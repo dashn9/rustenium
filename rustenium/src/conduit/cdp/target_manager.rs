@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use rustenium_cdp_definitions::Command;
+use rustenium_cdp_definitions::browser_protocol::page::command_builders::EnableBuilder as PageEnableBuilder;
 use rustenium_cdp_definitions::browser_protocol::page::commands::{
     AddScriptToEvaluateOnNewDocument, AddScriptToEvaluateOnNewDocumentMethod,
     AddScriptToEvaluateOnNewDocumentParams,
@@ -125,7 +126,9 @@ async fn install<T: ConnectionTransport + Send + Sync>(
                 method: AddScriptToEvaluateOnNewDocumentMethod::AddScriptToEvaluateOnNewDocument,
                 params: AddScriptToEvaluateOnNewDocumentParams::new(source),
             };
-            session.lock().await.send_to(cmd, sid).await.map(|_| ())
+            session.lock().await.send_to(cmd, sid.clone()).await?;
+            // Scripts reach later documents only with Page enabled.
+            session.lock().await.send_to(PageEnableBuilder::default().build(), sid).await.map(|_| ())
         }
         TargetKind::Worker => {
             let cmd = EvaluateBuilder::default()
@@ -440,9 +443,13 @@ impl<T: ConnectionTransport + Send + Sync + 'static> TargetManager<T> {
                         let Some(source) = source else { continue };
                         match kind {
                             TargetKind::Document => {
+                                // Run now too: the paused target's first document already exists.
                                 fire(&session, &child, AddScriptToEvaluateOnNewDocument {
                                     method: AddScriptToEvaluateOnNewDocumentMethod::AddScriptToEvaluateOnNewDocument,
-                                    params: AddScriptToEvaluateOnNewDocumentParams::new(source),
+                                    params: AddScriptToEvaluateOnNewDocumentParams {
+                                        run_immediately: Some(true),
+                                        ..AddScriptToEvaluateOnNewDocumentParams::new(source)
+                                    },
                                 }, None).await
                             }
                             TargetKind::Worker => {
@@ -451,6 +458,10 @@ impl<T: ConnectionTransport + Send + Sync + 'static> TargetManager<T> {
                             }
                             TargetKind::Other => {}
                         }
+                    }
+                    // Scripts reach later documents only with Page enabled; enabling before them runs them late.
+                    if kind == TargetKind::Document {
+                        fire(&session, &child, PageEnableBuilder::default().build(), None).await;
                     }
 
                     // Re-arm BEFORE releasing. Auto-attach is scoped to the session
