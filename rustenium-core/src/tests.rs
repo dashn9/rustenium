@@ -2,6 +2,46 @@ mod transport_tests {
     use crate::transport::{ConnectionTransportConfig, ConnectionTransportProtocol};
 
     #[test]
+    fn parses_websocket_endpoints_with_or_without_ports() {
+        let hosted = ConnectionTransportConfig::from_ws_url(
+            "wss://browser.example//cdp/browser?token=redacted%2Fvalue",
+        )
+        .unwrap();
+        assert!(matches!(hosted.protocol, ConnectionTransportProtocol::Wss));
+        assert_eq!(hosted.host, "browser.example");
+        assert_eq!(hosted.port, 443);
+        assert_eq!(hosted.path(), "//cdp/browser?token=redacted%2Fvalue");
+
+        let local =
+            ConnectionTransportConfig::from_ws_url("ws://127.0.0.1:9222/devtools/browser/foo")
+                .unwrap();
+        assert!(matches!(local.protocol, ConnectionTransportProtocol::Ws));
+        assert_eq!(local.port, 9222);
+        assert_eq!(local.path(), "/devtools/browser/foo");
+
+        let plain = ConnectionTransportConfig::from_ws_url("ws://browser.example").unwrap();
+        assert_eq!(plain.port, 80);
+        assert_eq!(plain.path(), "/");
+
+        let ipv6 =
+            ConnectionTransportConfig::from_ws_url("wss://[::1]/cdp?token=redacted").unwrap();
+        assert_eq!(ipv6.host_port(), "[::1]:443");
+    }
+
+    #[test]
+    fn rejects_invalid_websocket_endpoints_without_echoing_them() {
+        for url in [
+            "https://browser.example/cdp?token=secret",
+            "wss://browser.example:bad/cdp?token=secret",
+            "wss://user:secret@browser.example/cdp",
+            "wss://browser.example/cdp#secret",
+        ] {
+            let problem = ConnectionTransportConfig::from_ws_url(url).unwrap_err();
+            assert!(!problem.contains("secret"));
+        }
+    }
+
+    #[test]
     fn default_config() {
         let config = ConnectionTransportConfig::default();
         assert_eq!(config.host, "localhost");

@@ -2,7 +2,7 @@ use fastwebsockets::{
     Frame, OpCode, WebSocket, WebSocketError, WebSocketRead, WebSocketWrite, handshake,
 };
 use hyper::{
-    Request,
+    Request, Uri,
     body::Bytes,
     header::{CONNECTION, UPGRADE},
     upgrade::Upgraded,
@@ -15,6 +15,10 @@ use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName},
+};
 
 #[derive(Debug, Clone)]
 pub enum ConnectionTransportProtocol {
@@ -70,35 +74,44 @@ impl ConnectionTransportConfig {
     }
 
     pub fn path(&self) -> String {
-        let path_str = self.path.trim_start_matches('/');
-        format!("/{}", path_str)
+        if self.path.starts_with('/') {
+            return self.path.clone();
+        }
+        format!("/{}", self.path)
     }
 
-    /// Parse a WebSocket URL (`ws://` or `wss://`) into a `ConnectionTransportConfig`.
+    /// Parse a browser WebSocket URL, preserving its path and query string.
+    ///
+    /// When the port is omitted, `ws` uses 80 and `wss` uses 443.
     pub fn from_ws_url(url: &str) -> Result<Self, String> {
-        let (protocol_str, rest) = url
-            .split_once("://")
-            .ok_or_else(|| format!("missing '://' in URL: {}", url))?;
-
-        let protocol = match protocol_str {
-            "ws" => ConnectionTransportProtocol::Ws,
-            "wss" => ConnectionTransportProtocol::Wss,
-            p => return Err(format!("unsupported WebSocket protocol: {}", p)),
+        if url.contains('#') {
+            return Err("WebSocket URL must not contain a fragment".into());
+        }
+        let uri = url.parse::<Uri>().map_err(|_| "invalid WebSocket URL")?;
+        let (protocol, default_port) = match uri.scheme_str() {
+            Some("ws") => (ConnectionTransportProtocol::Ws, 80),
+            Some("wss") => (ConnectionTransportProtocol::Wss, 443),
+            _ => return Err("expected a ws:// or wss:// URL".into()),
         };
-
-        let (host_port, path_tail) = rest.split_once('/').unwrap_or((rest, ""));
-        let (host, port_str) = host_port
-            .rsplit_once(':')
-            .ok_or_else(|| format!("missing port in URL: {}", url))?;
-        let port = port_str
-            .parse::<u16>()
-            .map_err(|e| format!("invalid port '{}': {}", port_str, e))?;
+        let authority = uri.authority().ok_or("WebSocket URL is missing a host")?;
+        let host = authority.host();
+        if host.is_empty() || authority.as_str().contains('@') {
+            return Err("WebSocket URL must contain a host without user information".into());
+        }
+        let port = if authority.as_str() == host {
+            default_port
+        } else {
+            authority.port_u16().ok_or("invalid WebSocket port")?
+        };
 
         Ok(Self {
             protocol,
-            host: host.to_string(),
+            host: host.into(),
             port,
-            path: format!("/{}", path_tail),
+            path: uri
+                .path_and_query()
+                .map_or("/", |path| path.as_str())
+                .into(),
         })
     }
 }
@@ -149,6 +162,42 @@ impl ConnectionTransport for WebsocketConnectionTransport {
 }
 
 impl WebsocketConnectionTransport {
+    /// Connect to a WebSocket. For `wss`, the server certificate is verified
+    /// against the public WebPKI roots before the WebSocket upgrade.
+    ///
+    /// This smoke test reads the Chrome version from a browser-level CDP URL.
+    /// Set `CHROME_CDP_URL` to the full endpoint, including any query string.
+    /// You can use a local debugging browser or an authorized
+    /// [hosted Chrome desktop](https://cloudbrowser.tv/virtual-browser) with a CDP link.
+    /// Keep authenticated endpoints in a secret store and pass them at runtime.
+    ///
+    /// ```no_run
+    /// use rustenium_core::transport::{
+    ///     ConnectionTransport, ConnectionTransportConfig, WebsocketConnectionTransport,
+    /// };
+    /// use std::time::Duration;
+    /// use tokio::{sync::mpsc, time::timeout};
+    ///
+    /// #[tokio::main]
+    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ///     let endpoint = std::env::var("CHROME_CDP_URL")?;
+    ///     let config = ConnectionTransportConfig::from_ws_url(&endpoint)?;
+    ///     let mut socket = timeout(Duration::from_secs(10), WebsocketConnectionTransport::new(&config))
+    ///         .await??;
+    ///     let (sender, mut replies) = mpsc::unbounded_channel();
+    ///     socket.listen(sender);
+    ///     socket.send(r#"{"id":1,"method":"Browser.getVersion"}"#.into()).await;
+    ///
+    ///     let reply = timeout(Duration::from_secs(5), replies.recv())
+    ///         .await?
+    ///         .ok_or("CDP connection closed before the reply")?;
+    ///     socket.close().await;
+    ///     let message: serde_json::Value = serde_json::from_str(&reply)?;
+    ///     let product = message["result"]["product"].as_str().ok_or("missing browser product")?;
+    ///     println!("{product}");
+    ///     Ok(())
+    /// }
+    /// ```
     pub async fn new(
         connection_config: &ConnectionTransportConfig,
     ) -> Result<Self, Box<dyn Error>> {
@@ -158,10 +207,7 @@ impl WebsocketConnectionTransport {
         let retry_delay_ms = 400;
         let mut retries = 3;
 
-        tracing::debug!(
-            "[WebsocketConnectionTransport]: Connecting to websocket @ url: {}",
-            connection_config.full_endpoint()
-        );
+        tracing::debug!("Connecting to WebSocket");
         let stream = loop {
             match TcpStream::connect(&addr_host).await {
                 Ok(stream) => break stream,
@@ -189,12 +235,29 @@ impl WebsocketConnectionTransport {
                 fastwebsockets::handshake::generate_key(),
             )
             .header("Sec-WebSocket-Version", "13")
-            .body(http_body_util::Empty::<Bytes>::new())
-            .unwrap();
+            .body(http_body_util::Empty::<Bytes>::new())?;
 
-        let (mut ws, _) = handshake::client(&SpawnExecutor, req, stream)
-            .await
-            .unwrap();
+        let (mut ws, _) = if matches!(connection_config.protocol, ConnectionTransportProtocol::Wss)
+        {
+            let host = connection_config
+                .host
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            let server_name = ServerName::try_from(host.to_owned())?;
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let config =
+                ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                    .with_safe_default_protocol_versions()?
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+            let tls = TlsConnector::from(Arc::new(config))
+                .connect(server_name, stream)
+                .await?;
+            handshake::client(&SpawnExecutor, req, tls).await?
+        } else {
+            handshake::client(&SpawnExecutor, req, stream).await?
+        };
         ws = Self::configure_client(ws);
         let (rx, tx) = ws.split(tokio::io::split);
 

@@ -38,10 +38,7 @@ impl BidiSession<WebsocketConnectionTransport> {
         let transport = WebsocketConnectionTransport::new(connection_config)
             .await
             .unwrap();
-        tracing::info!(
-            "Connected to WebSocket at {}",
-            connection_config.full_endpoint()
-        );
+        tracing::info!("Connected to WebSocket");
         let connection = BidiConnection::new(transport);
         connection.start_listeners();
 
